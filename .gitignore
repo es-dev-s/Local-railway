@@ -1,0 +1,6 @@
+# Binaries
+bin/
+*.exe
+
+# Environment
+.env
