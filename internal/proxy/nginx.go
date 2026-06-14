@@ -55,15 +55,21 @@ func (m *NginxManager) Stop() {
 	_ = m.signal("quit")
 }
 
-func (m *NginxManager) RegisterApp(appID string, port int) error {
+type AppRoute struct {
+	ID        string
+	Subdomain string
+	Port      int
+}
+
+func (m *NginxManager) RegisterApp(route AppRoute) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if port <= 0 {
-		return fmt.Errorf("invalid port for app %s", appID)
+	if route.Port <= 0 {
+		return fmt.Errorf("invalid port for app %s", route.ID)
 	}
 
-	if err := m.writeAppConfigLocked(appID, port); err != nil {
+	if err := m.writeAppConfigLocked(route); err != nil {
 		return err
 	}
 	return m.reload()
@@ -95,7 +101,7 @@ func (m *NginxManager) SyncApps(apps []AppRoute) error {
 			continue
 		}
 		keep[app.ID+".conf"] = struct{}{}
-		if err := m.writeAppConfigLocked(app.ID, app.Port); err != nil {
+		if err := m.writeAppConfigLocked(app); err != nil {
 			return err
 		}
 	}
@@ -108,23 +114,18 @@ func (m *NginxManager) SyncApps(apps []AppRoute) error {
 		}
 	}
 
-	if m.isListening(m.cfg.ProxyAddr()) {
+	if m.isListening(m.probeAddr()) {
 		return m.reload()
 	}
 	return nil
-}
-
-type AppRoute struct {
-	ID   string
-	Port int
 }
 
 func (m *NginxManager) ProxyBaseURL() string {
 	return m.cfg.ProxyBaseURL()
 }
 
-func (m *NginxManager) AppURL(appID string) string {
-	return m.cfg.ProxyBaseURL() + "/apps/" + appID + "/"
+func (m *NginxManager) AppURL(appID, subdomain string) string {
+	return m.cfg.AppURLForID(appID, subdomain)
 }
 
 func (m *NginxManager) ensureLayout() error {
@@ -158,9 +159,71 @@ func (m *NginxManager) appConfigPath(appID string) string {
 }
 
 func (m *NginxManager) writeMainConfig() error {
+	if m.cfg.SubdomainRouting && m.cfg.PublicDomain != "" {
+		return m.writeSubdomainMainConfig()
+	}
+	return m.writePathMainConfig()
+}
+
+func (m *NginxManager) writeSubdomainMainConfig() error {
+	domain := m.cfg.PublicDomain
+	conf := fmt.Sprintf(`worker_processes  1;
+error_log  %s;
+pid        %s;
+
+events {
+    worker_connections  1024;
+}
+
+http {
+    include       %s;
+    default_type  application/octet-stream;
+    sendfile      on;
+    keepalive_timeout  65;
+    server_tokens off;
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      close;
+    }
+
+%s
+    server {
+        listen %s ssl default_server;
+        server_name _;
+
+        ssl_certificate     %s;
+        ssl_certificate_key %s;
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_ciphers         HIGH:!aNULL:!MD5;
+        ssl_prefer_server_ciphers on;
+
+        return 404;
+    }
+
+    include %s;
+}
+`,
+		nginxPath(filepath.Join(m.cfg.NginxDir, "logs", "error.log")),
+		nginxPath(filepath.Join(m.cfg.NginxDir, "nginx.pid")),
+		nginxPath(filepath.Join(m.cfg.NginxDir, "conf", "mime.types")),
+		m.globalHTTPRedirectBlock(domain),
+		m.tlsListenDirective(),
+		nginxPath(m.cfg.CertFile()),
+		nginxPath(m.cfg.KeyFile()),
+		nginxPath(filepath.Join(m.appsConfigDir(), "*.conf")),
+	)
+	return os.WriteFile(m.mainConfigPath(), []byte(conf), 0o644)
+}
+
+func (m *NginxManager) writePathMainConfig() error {
 	var conf string
 
 	if m.cfg.TLSEnabled {
+		serverName := "localhost"
+		if m.cfg.PublicDomain != "" {
+			serverName = m.cfg.PublicDomain + " localhost 127.0.0.1"
+		}
 		conf = fmt.Sprintf(`worker_processes  1;
 error_log  %s;
 pid        %s;
@@ -183,7 +246,7 @@ http {
 
     server {
         listen       %s ssl;
-        server_name  localhost;
+        server_name  %s;
 
         ssl_certificate     %s;
         ssl_certificate_key %s;
@@ -207,7 +270,8 @@ http {
 			nginxPath(filepath.Join(m.cfg.NginxDir, "logs", "error.log")),
 			nginxPath(filepath.Join(m.cfg.NginxDir, "nginx.pid")),
 			nginxPath(filepath.Join(m.cfg.NginxDir, "conf", "mime.types")),
-			m.cfg.ProxyAddr(),
+			m.tlsListenDirective(),
+			serverName,
 			nginxPath(m.cfg.CertFile()),
 			nginxPath(m.cfg.KeyFile()),
 			nginxPath(filepath.Join(m.appsConfigDir(), "*.conf")),
@@ -261,65 +325,161 @@ http {
 	return os.WriteFile(m.mainConfigPath(), []byte(conf), 0o644)
 }
 
-func (m *NginxManager) httpRedirectBlock() string {
-	if !m.cfg.TLSRedirectHTTP || m.cfg.ProxyPort == m.cfg.TLSProxyPort {
+func (m *NginxManager) tlsListenDirective() string {
+	if m.cfg.TLSStandardPorts {
+		return fmt.Sprintf("%d", m.cfg.TLSProxyPort)
+	}
+	return m.cfg.ProxyListenAddr()
+}
+
+func (m *NginxManager) httpListenDirective() string {
+	if m.cfg.TLSStandardPorts {
+		return fmt.Sprintf("%d", m.cfg.ProxyPort)
+	}
+	return m.cfg.HTTPProxyAddr()
+}
+
+func (m *NginxManager) httpsRedirectTarget() string {
+	if m.cfg.TLSStandardPorts {
+		return "https://$host$request_uri"
+	}
+	return fmt.Sprintf("https://$host:%d$request_uri", m.cfg.TLSProxyPort)
+}
+
+func (m *NginxManager) globalHTTPRedirectBlock(domain string) string {
+	if !m.cfg.TLSRedirectHTTP || !m.cfg.TLSEnabled {
 		return ""
 	}
 	return fmt.Sprintf(`
     server {
-        listen       %s;
-        server_name  localhost;
-        return 301 https://$host:%d$request_uri;
+        listen %s;
+        server_name %s www.%s *.%s;
+        return 301 %s;
     }
-`, m.cfg.HTTPProxyAddr(), m.cfg.TLSProxyPort)
+`, m.httpListenDirective(), domain, domain, domain, m.httpsRedirectTarget())
 }
 
-func (m *NginxManager) writeAppConfig(appID string, port int) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.writeAppConfigLocked(appID, port)
+func (m *NginxManager) httpRedirectBlock() string {
+	if !m.cfg.TLSRedirectHTTP || !m.cfg.TLSEnabled || m.cfg.ProxyPort == m.cfg.TLSProxyPort {
+		return ""
+	}
+	serverName := "localhost 127.0.0.1"
+	if m.cfg.PublicDomain != "" {
+		serverName = m.cfg.PublicDomain + " localhost 127.0.0.1"
+	}
+	return fmt.Sprintf(`
+    server {
+        listen       %s;
+        server_name  %s;
+        return 301 %s;
+    }
+`, m.httpListenDirective(), serverName, m.httpsRedirectTarget())
 }
 
-func (m *NginxManager) writeAppConfigLocked(appID string, port int) error {
-	location := "/apps/" + appID + "/"
-	upstream := fmt.Sprintf("http://127.0.0.1:%d", port)
+func (m *NginxManager) writeAppConfigLocked(route AppRoute) error {
+	if m.cfg.SubdomainRouting && m.cfg.PublicDomain != "" {
+		return m.writeSubdomainAppConfig(route)
+	}
+	return m.writePathAppConfig(route)
+}
+
+func (m *NginxManager) writeSubdomainAppConfig(route AppRoute) error {
+	subdomain := route.Subdomain
+	if subdomain == "" {
+		subdomain = "app"
+	}
+	host := subdomain + "." + m.cfg.PublicDomain
+	upstream := fmt.Sprintf("http://127.0.0.1:%d", route.Port)
+
+	proxyBlock := fmt.Sprintf(`    location / {
+        proxy_pass %s;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+    }
+`, upstream)
+
+	var conf string
+	if m.cfg.TLSEnabled {
+		conf = fmt.Sprintf(`# %s → port %d
+server {
+    listen %s ssl;
+    server_name %s;
+
+    ssl_certificate     %s;
+    ssl_certificate_key %s;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size 100m;
+
+%s}
+`,
+			host, route.Port,
+			m.tlsListenDirective(), host,
+			nginxPath(m.cfg.CertFile()),
+			nginxPath(m.cfg.KeyFile()),
+			proxyBlock,
+		)
+		if m.cfg.TLSRedirectHTTP {
+			conf += fmt.Sprintf(`
+server {
+    listen %s;
+    server_name %s;
+    return 301 %s;
+}
+`, m.httpListenDirective(), host, m.httpsRedirectTarget())
+		}
+	} else {
+		conf = fmt.Sprintf(`# %s → port %d
+server {
+    listen %s;
+    server_name %s;
+
+    client_max_body_size 100m;
+
+%s}
+`, host, route.Port, m.httpListenDirective(), host, proxyBlock)
+	}
+
+	return os.WriteFile(m.appConfigPath(route.ID), []byte(conf), 0o644)
+}
+
+func (m *NginxManager) writePathAppConfig(route AppRoute) error {
+	location := "/apps/" + route.ID + "/"
+	upstream := fmt.Sprintf("http://127.0.0.1:%d", route.Port)
 
 	conf := fmt.Sprintf(`location %s {
     proxy_pass %s;
-    proxy_http_version 1.1;
+%s    proxy_set_header X-Forwarded-Prefix %s;
+    proxy_buffering off;
+    proxy_redirect / %s;
+    proxy_redirect ~^/(.*)$ %s$1;
+}
+`, location, upstream+"/", m.proxyCommonHeaders(), location, location, location)
+
+	return os.WriteFile(m.appConfigPath(route.ID), []byte(conf), 0o644)
+}
+
+func (m *NginxManager) proxyCommonHeaders() string {
+	return `    proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Forwarded-Host $host;
-    proxy_set_header X-Forwarded-Prefix %s;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;
-    proxy_buffering off;
-    proxy_redirect off;
-}
-`, location, upstream+"/", location)
-
-	return os.WriteFile(m.appConfigPath(appID), []byte(conf), 0o644)
+`
 }
 
-func (m *NginxManager) ensureRunning(ctx context.Context) error {
-	if m.isListening(m.cfg.ProxyAddr()) {
-		return m.reload()
-	}
-
-	if err := m.startNginx(ctx); err != nil {
-		return err
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if m.isListening(m.cfg.ProxyAddr()) {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("nginx did not start listening on %s", m.cfg.ProxyAddr())
+func (m *NginxManager) writeAppConfig(appID string, port int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.writeAppConfigLocked(AppRoute{ID: appID, Port: port})
 }
 
 func (m *NginxManager) startNginx(ctx context.Context) error {
@@ -342,11 +502,16 @@ func (m *NginxManager) startNginx(ctx context.Context) error {
 	return nil
 }
 
-func (m *NginxManager) reload() error {
-	if err := m.signal("reload"); err != nil {
-		return m.ensureRunning(context.Background())
+func (m *NginxManager) probeAddr() string {
+	host := m.cfg.ProxyHost
+	if host == "" || host == "0.0.0.0" {
+		host = "127.0.0.1"
 	}
-	return nil
+	port := m.cfg.ProxyPort
+	if m.cfg.TLSEnabled {
+		port = m.cfg.TLSProxyPort
+	}
+	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
 }
 
 func (m *NginxManager) signal(action string) error {

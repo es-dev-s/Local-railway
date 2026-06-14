@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -36,13 +37,17 @@ func (m *Manager) Ensure() error {
 		return err
 	}
 
-	if m.certsValid() {
+	if m.certsValid() && m.domainsMatch() {
 		m.logger.Info("using existing TLS certificate", "cert", m.cfg.CertFile())
 		return nil
 	}
 
+	_ = os.Remove(m.cfg.CertFile())
+	_ = os.Remove(m.cfg.KeyFile())
+
 	if mkcert, err := m.resolveMkcert(); err == nil {
 		if err := m.generateWithMkcert(mkcert); err == nil {
+			_ = m.saveDomainsSnapshot()
 			m.logger.Info("TLS certificate generated with mkcert", "cert", m.cfg.CertFile(), "domains", m.cfg.TLSDomains)
 			return nil
 		}
@@ -56,6 +61,7 @@ func (m *Manager) Ensure() error {
 	if err := m.generateSelfSigned(); err != nil {
 		return err
 	}
+	_ = m.saveDomainsSnapshot()
 	m.logger.Warn(
 		"using self-signed TLS certificate — browsers will warn unless you trust it",
 		"cert", m.cfg.CertFile(),
@@ -84,6 +90,22 @@ func (m *Manager) certsValid() bool {
 		return false
 	}
 	return time.Now().Before(cert.NotAfter.Add(-24 * time.Hour))
+}
+
+func (m *Manager) domainsSnapshotPath() string {
+	return filepath.Join(m.cfg.CertDir, "domains.snapshot")
+}
+
+func (m *Manager) domainsMatch() bool {
+	stored, err := os.ReadFile(m.domainsSnapshotPath())
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(stored)) == strings.Join(m.cfg.TLSDomains, ",")
+}
+
+func (m *Manager) saveDomainsSnapshot() error {
+	return os.WriteFile(m.domainsSnapshotPath(), []byte(strings.Join(m.cfg.TLSDomains, ",")), 0o644)
 }
 
 func (m *Manager) generateWithMkcert(mkcert string) error {

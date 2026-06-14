@@ -15,6 +15,7 @@ type HealthResponse struct {
 	Timestamp    string `json:"timestamp"`
 	APIURL       string `json:"api_url"`
 	ProxyURL     string `json:"proxy_url"`
+	PublicDomain string `json:"public_domain,omitempty"`
 	ProxyEngine  string `json:"proxy_engine"`
 	TLSEnabled   bool   `json:"tls_enabled"`
 	TLSProxyPort int    `json:"tls_proxy_port,omitempty"`
@@ -29,6 +30,7 @@ func Health(cfg config.Config, _ *proxy.NginxManager) http.HandlerFunc {
 			Timestamp:    time.Now().UTC().Format(time.RFC3339),
 			APIURL:       cfg.APIBaseURL(),
 			ProxyURL:     cfg.ProxyBaseURL(),
+			PublicDomain: cfg.PublicDomain,
 			ProxyEngine:  "nginx",
 			TLSEnabled:   cfg.TLSEnabled,
 			TLSProxyPort: cfg.TLSProxyPort,

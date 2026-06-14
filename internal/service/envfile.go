@@ -32,6 +32,10 @@ func PrepareProjectEnv(app *model.App, proxyURL string, phase EnvPhase, port int
 		cleanURL := strings.TrimSuffix(proxyURL, "/")
 		merged["APP_URL"] = cleanURL
 		merged["NEXT_PUBLIC_APP_URL"] = cleanURL
+		if strings.HasPrefix(cleanURL, "https://") {
+			merged["AUTH_SECURE_COOKIES"] = "true"
+			merged["AUTH_URL"] = cleanURL
+		}
 	}
 
 	switch phase {

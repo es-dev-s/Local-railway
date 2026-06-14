@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS apps (
 	status TEXT NOT NULL DEFAULT 'registered',
 	local_path TEXT NOT NULL DEFAULT '',
 	working_dir TEXT NOT NULL DEFAULT '',
+	subdomain TEXT NOT NULL DEFAULT '',
 	proxy_path TEXT NOT NULL DEFAULT '',
 	github_token TEXT NOT NULL DEFAULT '',
 	auto_redeploy INTEGER NOT NULL DEFAULT 0,
@@ -63,8 +64,21 @@ CREATE TABLE IF NOT EXISTS apps (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );`
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	_, _ = s.db.Exec(`ALTER TABLE apps ADD COLUMN subdomain TEXT NOT NULL DEFAULT ''`)
+	return nil
+}
+
+func (s *Store) SubdomainInUse(ctx context.Context, subdomain, excludeID string) (bool, error) {
+	row := s.db.QueryRowContext(ctx, `
+SELECT COUNT(1) FROM apps WHERE subdomain = ? AND id != ?`, subdomain, excludeID)
+	var count int
+	if err := row.Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (s *Store) Create(ctx context.Context, app *model.App) error {
@@ -76,12 +90,12 @@ func (s *Store) Create(ctx context.Context, app *model.App) error {
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO apps (
 	id, name, repo_url, branch, build_command, start_command, port, allocated_port,
-	env_vars, status, local_path, working_dir, proxy_path, github_token,
+	env_vars, status, local_path, working_dir, subdomain, proxy_path, github_token,
 	auto_redeploy, poll_interval_sec, last_remote_sha, last_error, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		app.ID, app.Name, app.RepoURL, app.Branch, app.BuildCommand, app.StartCommand,
 		app.Port, app.AllocatedPort, string(envJSON), string(app.Status),
-		app.LocalPath, app.WorkingDir, app.ProxyPath, app.GitHubToken,
+		app.LocalPath, app.WorkingDir, app.Subdomain, app.ProxyPath, app.GitHubToken,
 		boolToInt(app.AutoRedeploy), app.PollIntervalSec, app.LastRemoteSHA, app.LastError,
 		app.CreatedAt.UTC().Format(time.RFC3339), app.UpdatedAt.UTC().Format(time.RFC3339),
 	)
@@ -99,12 +113,12 @@ func (s *Store) Update(ctx context.Context, app *model.App) error {
 UPDATE apps SET
 	name = ?, repo_url = ?, branch = ?, build_command = ?, start_command = ?,
 	port = ?, allocated_port = ?, env_vars = ?, status = ?, local_path = ?,
-	working_dir = ?, proxy_path = ?, github_token = ?, auto_redeploy = ?,
+	working_dir = ?, subdomain = ?, proxy_path = ?, github_token = ?, auto_redeploy = ?,
 	poll_interval_sec = ?, last_remote_sha = ?, last_error = ?, updated_at = ?
 WHERE id = ?`,
 		app.Name, app.RepoURL, app.Branch, app.BuildCommand, app.StartCommand,
 		app.Port, app.AllocatedPort, string(envJSON), string(app.Status),
-		app.LocalPath, app.WorkingDir, app.ProxyPath, app.GitHubToken,
+		app.LocalPath, app.WorkingDir, app.Subdomain, app.ProxyPath, app.GitHubToken,
 		boolToInt(app.AutoRedeploy), app.PollIntervalSec, app.LastRemoteSHA, app.LastError,
 		app.UpdatedAt.UTC().Format(time.RFC3339), app.ID,
 	)
@@ -119,7 +133,7 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 func (s *Store) Get(ctx context.Context, id string) (*model.App, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT
 	id, name, repo_url, branch, build_command, start_command, port, allocated_port,
-	env_vars, status, local_path, working_dir, proxy_path, github_token,
+	env_vars, status, local_path, working_dir, subdomain, proxy_path, github_token,
 	auto_redeploy, poll_interval_sec, last_remote_sha, last_error, created_at, updated_at
 FROM apps WHERE id = ?`, id)
 	return scanApp(row)
@@ -128,7 +142,7 @@ FROM apps WHERE id = ?`, id)
 func (s *Store) List(ctx context.Context) ([]model.App, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT
 	id, name, repo_url, branch, build_command, start_command, port, allocated_port,
-	env_vars, status, local_path, working_dir, proxy_path, github_token,
+	env_vars, status, local_path, working_dir, subdomain, proxy_path, github_token,
 	auto_redeploy, poll_interval_sec, last_remote_sha, last_error, created_at, updated_at
 FROM apps ORDER BY created_at DESC`)
 	if err != nil {
@@ -150,7 +164,7 @@ FROM apps ORDER BY created_at DESC`)
 func (s *Store) ListRunning(ctx context.Context) ([]model.App, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT
 	id, name, repo_url, branch, build_command, start_command, port, allocated_port,
-	env_vars, status, local_path, working_dir, proxy_path, github_token,
+	env_vars, status, local_path, working_dir, subdomain, proxy_path, github_token,
 	auto_redeploy, poll_interval_sec, last_remote_sha, last_error, created_at, updated_at
 FROM apps WHERE status = 'running'`)
 	if err != nil {
@@ -181,7 +195,7 @@ func scanApp(row rowScanner) (*model.App, error) {
 	err := row.Scan(
 		&app.ID, &app.Name, &app.RepoURL, &app.Branch, &app.BuildCommand, &app.StartCommand,
 		&app.Port, &app.AllocatedPort, &envJSON, &status, &app.LocalPath, &app.WorkingDir,
-		&app.ProxyPath, &app.GitHubToken, &autoRedeploy, &app.PollIntervalSec,
+		&app.Subdomain, &app.ProxyPath, &app.GitHubToken, &autoRedeploy, &app.PollIntervalSec,
 		&app.LastRemoteSHA, &app.LastError, &createdAt, &updatedAt,
 	)
 	if err != nil {

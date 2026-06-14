@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/mase/mase-server/internal/config"
+	"github.com/mase/mase-server/internal/domain"
 	"github.com/mase/mase-server/internal/model"
 	"github.com/mase/mase-server/internal/proxy"
 	"github.com/mase/mase-server/internal/store"
@@ -62,9 +64,11 @@ func (m *Manager) CreateApp(ctx context.Context, req model.CreateAppRequest) (*m
 
 	id := uuid.NewString()
 	now := time.Now().UTC()
+	subdomain := m.ensureUniqueSubdomain(ctx, domain.Slugify(req.Name), "")
 	app := &model.App{
 		ID:              id,
 		Name:            strings.TrimSpace(req.Name),
+		Subdomain:       subdomain,
 		RepoURL:         strings.TrimSpace(req.RepoURL),
 		Branch:          model.DefaultBranch(req.Branch),
 		BuildCommand:    req.BuildCommand,
@@ -332,6 +336,9 @@ func (m *Manager) DeployApp(ctx context.Context, id string) (*model.DeployProgre
 				return err
 			}
 			ResolveCommands(app)
+			if app.Subdomain == "" {
+				app.Subdomain = m.ensureUniqueSubdomain(c, domain.Slugify(app.Name), app.ID)
+			}
 			return m.save(c, app)
 		}},
 		{"stop", func(c context.Context) error {
@@ -409,9 +416,9 @@ func (m *Manager) Nginx() *proxy.NginxManager {
 
 func (m *Manager) ProxyURL(app *model.App) string {
 	if m.nginx != nil {
-		return m.nginx.AppURL(app.ID)
+		return m.nginx.AppURL(app.ID, app.Subdomain)
 	}
-	return m.cfg.ProxyBaseURL() + app.ProxyPath + "/"
+	return m.cfg.AppURLForID(app.ID, app.Subdomain)
 }
 
 func (m *Manager) verifyProcessRunning(ctx context.Context, id string, app *model.App, port int) error {
@@ -439,7 +446,11 @@ func (m *Manager) verifyProcessRunning(ctx context.Context, id string, app *mode
 		return fmt.Errorf("%s", app.LastError)
 	}
 
-	if err := m.nginx.RegisterApp(id, port); err != nil {
+	if err := m.nginx.RegisterApp(proxy.AppRoute{
+		ID:        id,
+		Subdomain: app.Subdomain,
+		Port:      port,
+	}); err != nil {
 		app.LastError = err.Error()
 		_ = m.save(ctx, app)
 		return err
@@ -566,13 +577,32 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	routes := make([]proxy.AppRoute, 0, len(apps))
 	for i := range apps {
 		app := apps[i]
+		if app.Subdomain == "" {
+			app.Subdomain = m.ensureUniqueSubdomain(ctx, domain.Slugify(app.Name), app.ID)
+			_ = m.save(ctx, &app)
+		}
 		if app.AllocatedPort > 0 {
 			m.ports.Sync(app.ID, app.AllocatedPort)
 		}
-		if app.AutoRedeploy {
-			m.startPoller(&app)
+		if app.AllocatedPort > 0 && isPortListening(app.AllocatedPort) {
+			routes = append(routes, proxy.AppRoute{
+				ID:        app.ID,
+				Subdomain: app.Subdomain,
+				Port:      app.AllocatedPort,
+			})
+			if app.Status != model.StatusRunning {
+				app.Status = model.StatusRunning
+				app.LastError = ""
+				_ = m.save(ctx, &app)
+			}
+			if app.AutoRedeploy {
+				m.startPoller(&app)
+			}
+			continue
 		}
 		if app.Status == model.StatusRunning {
 			app.Status = model.StatusStopped
@@ -580,13 +610,35 @@ func (m *Manager) Bootstrap(ctx context.Context) error {
 		}
 	}
 
-	return m.nginx.SyncApps(nil)
+	return m.nginx.SyncApps(routes)
+}
+
+func (m *Manager) ensureUniqueSubdomain(ctx context.Context, base, excludeID string) string {
+	candidate := base
+	for i := 0; ; i++ {
+		inUse, err := m.store.SubdomainInUse(ctx, candidate, excludeID)
+		if err != nil || !inUse {
+			return candidate
+		}
+		candidate = fmt.Sprintf("%s-%d", base, i+2)
+	}
+}
+
+func isPortListening(port int) bool {
+	if port <= 0 {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprintf("%d", port)), 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func (m *Manager) Shutdown(ctx context.Context) {
 	apps, _ := m.store.List(ctx)
 	for _, app := range apps {
 		m.stopPoller(app.ID)
-		_ = m.runtime.Stop(app.ID)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/mase/mase-server/internal/config"
 	"github.com/mase/mase-server/internal/handler"
 	"github.com/mase/mase-server/internal/middleware"
+	"github.com/mase/mase-server/internal/preflight"
 	"github.com/mase/mase-server/internal/proxy"
 	"github.com/mase/mase-server/internal/service"
 	"github.com/mase/mase-server/internal/store"
@@ -28,6 +29,14 @@ type Server struct {
 }
 
 func New(cfg config.Config, logger *slog.Logger) (*Server, error) {
+	if result, err := preflight.Run(cfg); err != nil {
+		return nil, err
+	} else {
+		for _, warning := range result.Warnings {
+			logger.Warn(warning)
+		}
+	}
+
 	for _, dir := range []string{cfg.DataDir, cfg.AppsDir, cfg.LogsDir, cfg.NginxDir, cfg.CertDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("create dir %s: %w", dir, err)
@@ -89,7 +98,9 @@ func (s *Server) Start() error {
 	s.logger.Info("starting mase-server",
 		"api_addr", s.cfg.APIAddr(),
 		"proxy_addr", s.cfg.ProxyAddr(),
+		"public_domain", s.cfg.PublicDomain,
 		"proxy_tls", s.cfg.TLSEnabled,
+		"standard_ports", s.cfg.TLSStandardPorts,
 		"proxy_engine", "nginx",
 		"data_dir", s.cfg.DataDir,
 	)

@@ -30,6 +30,7 @@ type App struct {
 	Status          AppStatus         `json:"status"`
 	LocalPath       string            `json:"local_path"`
 	WorkingDir      string            `json:"working_dir"`
+	Subdomain       string            `json:"subdomain"`
 	ProxyPath       string            `json:"proxy_path"`
 	ProxyURL        string            `json:"proxy_url,omitempty"`
 	GitHubToken     string            `json:"github_token,omitempty"`
